@@ -2,6 +2,8 @@
 
 import ctypes
 import os
+import re
+import subprocess
 import sys
 import winreg
 from typing import Literal
@@ -17,6 +19,15 @@ from flowlauncher import FlowLauncher
 Theme = Literal["light", "dark"]
 
 THEME_PATH = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+
+THEMES_DIR = os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\Windows\Themes")
+BASE_THEME_CANDIDATES = [
+    os.path.join(THEMES_DIR, "Custom.theme"),
+    os.path.expandvars(r"%SystemRoot%\resources\Themes\aero.theme"),
+]
+TOGGLE_THEME_PATH = os.path.join(THEMES_DIR, "DayNightToggle.theme")
+RUNDLL32 = os.path.expandvars(r"%SystemRoot%\system32\rundll32.exe")
+THEMECPL = os.path.expandvars(r"%SystemRoot%\system32\themecpl.dll")
 
 
 class ToggleWindowsTheme(FlowLauncher):
@@ -58,6 +69,57 @@ def set_theme(theme: Theme):
     set_reg("AppsUseLightTheme", value)
     set_reg("SystemUsesLightTheme", value)
     broadcast_message("ImmersiveColorSet")
+    apply_theme_file(theme)
+
+
+def apply_theme_file(theme: Theme):
+    # The registry write + WM_SETTINGCHANGE broadcast above is what most
+    # dark-mode-toggle scripts do, but on some systems (observed on Windows
+    # 11) it does not reliably repaint Explorer/the taskbar/Start, and the
+    # change to dark can silently get reverted back to light shortly after.
+    # Windows Settings applies the mode by writing SystemMode/AppMode into
+    # the active .theme file and opening it through its registered handler
+    # (themecpl.dll,OpenThemeAction). Doing the same here routes the change
+    # through the same code path Windows Settings itself uses, which is
+    # what actually makes it stick in both directions.
+    mode = theme.capitalize()
+    src = next((p for p in BASE_THEME_CANDIDATES if os.path.isfile(p)), None)
+    if src is None:
+        return
+
+    try:
+        with open(src, "r", encoding="utf-8-sig", errors="ignore") as f:
+            content = f.read()
+    except OSError:
+        return
+
+    content = patch_theme_mode(content, mode)
+
+    os.makedirs(THEMES_DIR, exist_ok=True)
+    with open(TOGGLE_THEME_PATH, "w", encoding="utf-8-sig") as f:
+        f.write(content)
+
+    subprocess.run(
+        [RUNDLL32, f"{THEMECPL},OpenThemeAction", TOGGLE_THEME_PATH],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def patch_theme_mode(content: str, mode: str) -> str:
+    section = re.search(r"(?im)^\[VisualStyles\][^\[]*", content)
+    if not section:
+        return content.rstrip("\n") + f"\n\n[VisualStyles]\nSystemMode={mode}\nAppMode={mode}\n"
+
+    block = section.group(0)
+    block, n1 = re.subn(r"(?im)^SystemMode=.*$", f"SystemMode={mode}", block)
+    block, n2 = re.subn(r"(?im)^AppMode=.*$", f"AppMode={mode}", block)
+    if not n1:
+        block = block.rstrip("\n") + f"\nSystemMode={mode}\n"
+    if not n2:
+        block = block.rstrip("\n") + f"\nAppMode={mode}\n"
+
+    return content[: section.start()] + block + content[section.end():]
 
 
 def get_reg(name):
