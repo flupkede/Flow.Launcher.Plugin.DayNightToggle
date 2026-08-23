@@ -46,7 +46,16 @@ class ToggleWindowsTheme(FlowLauncher):
         ]
 
     def toggle_windows_theme(self):
-        toggle_theme()
+        try:
+            toggle_theme()
+        except Exception:
+            import traceback
+
+            with open(
+                os.path.join(parent_folder_path, "error.log"), "a", encoding="utf-8"
+            ) as f:
+                f.write(traceback.format_exc() + "\n")
+            raise
 
 
 def toggle_theme():
@@ -137,6 +146,7 @@ def set_reg(name, value):
 def broadcast_message(message):
     HWND_BROADCAST = 0xFFFF
     WM_SETTINGCHANGE = 0x001A
+    WM_THEMECHANGED = 0x031A
     SMTO_ABORTIFHUNG = 0x0002
 
     ctypes.windll.user32.SendMessageTimeoutW(
@@ -146,6 +156,18 @@ def broadcast_message(message):
         message,
         SMTO_ABORTIFHUNG,
         5000,  # Timeout in milliseconds
+        None,
+    )
+    # WM_SETTINGCHANGE alone updates apps that poll the registry, but
+    # Explorer/taskbar/other already-open windows need WM_THEMECHANGED to
+    # actually repaint (this is what Windows Settings' own toggle sends).
+    ctypes.windll.user32.SendMessageTimeoutW(
+        HWND_BROADCAST,
+        WM_THEMECHANGED,
+        0,
+        None,
+        SMTO_ABORTIFHUNG,
+        5000,
         None,
     )
 
