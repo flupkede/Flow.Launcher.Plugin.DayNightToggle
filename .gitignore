@@ -1,0 +1,6 @@
+# Hidden directories (at any level) — tool-generated, never commit
+.*/
+**/.*/
+
+# Python
+__pycache__/
