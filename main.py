@@ -3,7 +3,6 @@
 import ctypes
 import os
 import re
-import subprocess
 import sys
 import winreg
 from typing import Literal
@@ -21,13 +20,14 @@ Theme = Literal["light", "dark"]
 THEME_PATH = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize"
 
 THEMES_DIR = os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\Windows\Themes")
+# Legacy file applied by earlier versions of this plugin; kept as a
+# fallback because it may still be the machine's active theme.
 BASE_THEME_CANDIDATES = [
     os.path.join(THEMES_DIR, "Custom.theme"),
+    os.path.join(THEMES_DIR, "DayNightToggle.theme"),
     os.path.expandvars(r"%SystemRoot%\resources\Themes\aero.theme"),
 ]
-TOGGLE_THEME_PATH = os.path.join(THEMES_DIR, "DayNightToggle.theme")
-RUNDLL32 = os.path.expandvars(r"%SystemRoot%\system32\rundll32.exe")
-THEMECPL = os.path.expandvars(r"%SystemRoot%\system32\themecpl.dll")
+THEMES_KEY = r"Software\Microsoft\Windows\CurrentVersion\Themes"
 
 
 class ToggleWindowsTheme(FlowLauncher):
@@ -78,41 +78,50 @@ def set_theme(theme: Theme):
     set_reg("AppsUseLightTheme", value)
     set_reg("SystemUsesLightTheme", value)
     broadcast_message("ImmersiveColorSet")
-    apply_theme_file(theme)
+    sync_theme_file(theme)
 
 
-def apply_theme_file(theme: Theme):
-    # The registry write + WM_SETTINGCHANGE broadcast above is what most
-    # dark-mode-toggle scripts do, but on some systems (observed on Windows
-    # 11) it does not reliably repaint Explorer/the taskbar/Start, and the
-    # change to dark can silently get reverted back to light shortly after.
-    # Windows Settings applies the mode by writing SystemMode/AppMode into
-    # the active .theme file and opening it through its registered handler
-    # (themecpl.dll,OpenThemeAction). Doing the same here routes the change
-    # through the same code path Windows Settings itself uses, which is
-    # what actually makes it stick in both directions.
-    mode = theme.capitalize()
-    src = next((p for p in BASE_THEME_CANDIDATES if os.path.isfile(p)), None)
-    if src is None:
+def active_theme_file():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, THEMES_KEY) as key:
+            path, _ = winreg.QueryValueEx(key, "CurrentTheme")
+    except OSError:
+        path = None
+    if path and os.path.isfile(path):
+        return path
+    return next((p for p in BASE_THEME_CANDIDATES if os.path.isfile(p)), None)
+
+
+def sync_theme_file(theme: Theme):
+    # Windows Settings persists a mode switch by patching SystemMode/AppMode
+    # into the active .theme file; if that file disagrees with the
+    # Personalize registry values, Windows can silently revert the change.
+    # Patching it here keeps the same persistent state Settings leaves
+    # behind. Deliberately NOT applied via the registered handler
+    # (rundll32 themecpl.dll,OpenThemeAction): invoking it is exactly what
+    # opened the Settings app after every toggle. The registry write and
+    # the WM_SETTINGCHANGE/WM_THEMECHANGED broadcasts above are what
+    # actually apply the mode to running windows.
+    path = active_theme_file()
+    if path is None:
         return
 
     try:
-        with open(src, "r", encoding="utf-8-sig", errors="ignore") as f:
+        with open(path, "r", encoding="utf-8-sig", errors="ignore") as f:
             content = f.read()
     except OSError:
         return
 
-    content = patch_theme_mode(content, mode)
+    content = patch_theme_mode(content, theme.capitalize())
 
-    os.makedirs(THEMES_DIR, exist_ok=True)
-    with open(TOGGLE_THEME_PATH, "w", encoding="utf-8-sig") as f:
-        f.write(content)
-
-    subprocess.run(
-        [RUNDLL32, f"{THEMECPL},OpenThemeAction", TOGGLE_THEME_PATH],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    try:
+        with open(path, "w", encoding="utf-8-sig") as f:
+            f.write(content)
+    except OSError:
+        # e.g. a built-in theme under %SystemRoot%, which needs admin to
+        # write. The mode itself is already applied via the registry and
+        # broadcasts; only the file sync is skipped.
+        pass
 
 
 def patch_theme_mode(content: str, mode: str) -> str:
